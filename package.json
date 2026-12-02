@@ -32,7 +32,7 @@
   "pnpm": {
     "overrides": {
       "axios": "1.20.0",
-      "ws": "8.21.0",
+      "ws": "8.23.0",
       "validator": "13.15.35",
       "form-data": "4.0.6",
       "follow-redirects": "1.16.2",
