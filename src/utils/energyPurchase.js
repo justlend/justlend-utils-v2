@@ -22,6 +22,7 @@ export const ENERGY_PURCHASE_PATHS = Object.freeze({
   poolHealth: '/v1/pool/health',
   quote: '/v1/price',
   buy: '/v1/consumer/energy/buy',
+  history: '/v1/consumer/energy/orders/history',
   order: id => `/v1/consumer/energy/orders/${encodeURIComponent(String(id))}`
 });
 
@@ -30,7 +31,8 @@ export const ENERGY_PURCHASE_TERMINAL_STATES = Object.freeze([
   'partial',
   'failed',
   'expired',
-  'cancelled'
+  'cancelled',
+  'refunded'
 ]);
 
 const PAYMENT_RISK_PREFIX = 'justlend_energy_purchase_risk:';
@@ -38,10 +40,12 @@ const PAYMENT_LOCK_PREFIX = 'justlend_energy_purchase_lock:';
 const DEFAULT_ORDER_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_PAYMENT_RETRY_MS = 2 * 60 * 1000;
 const DEFAULT_PURCHASE_INTENT_TTL_MS = 30 * 60 * 1000;
+const EXPIRED_TX_SAFETY_MARGIN_MS = 60 * 1000;
 const DETERMINISTIC_PRE_BROADCAST_CODES = new Set([
   'ADDR_OVERFLOW',
   'BAD_REQUEST',
   'CONFIG_INVALID',
+  'DUPLICATE_ORDER',
   'EMPTY_RECEIVERS',
   'INVALID_DURATION',
   'INVALID_RECEIVERS',
@@ -82,7 +86,7 @@ function normalizeBaseUrl(baseUrl, allowInsecureLocalhost) {
   } catch (cause) {
     throw new EnergyPurchaseError('CONFIG_INVALID', 'Energy purchase API baseUrl must be a valid URL.', { cause });
   }
-  const local = ['localhost', '127.0.0.1', '::1'].includes(parsed.hostname);
+  const local = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(parsed.hostname);
   if (parsed.protocol !== 'https:' && !(allowInsecureLocalhost === true && local && parsed.protocol === 'http:')) {
     throw new EnergyPurchaseError(
       'CONFIG_INVALID',
@@ -104,6 +108,128 @@ function validateAddress(address, label) {
 function validatePositiveInteger(value, label) {
   if (!Number.isSafeInteger(value) || value <= 0) {
     throw new EnergyPurchaseError('INVALID_AMOUNT', `${label} must be a positive safe integer.`);
+  }
+}
+
+const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+function responseInteger(value, label) {
+  const number = typeof value === 'number' ? value
+    : typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN;
+  if (!Number.isSafeInteger(number) || number <= 0) {
+    throw new EnergyPurchaseError('INVALID_RESPONSE', `${label} must be a positive safe integer.`);
+  }
+  return number;
+}
+
+// Keep the SDK's public names, but never silently choose between contradictory
+// current/legacy API fields. Error messages deliberately omit response values.
+function responseAlias(value, legacy, current, normalize = item => item) {
+  const oldValue = value[legacy] === undefined ? undefined : normalize(value[legacy]);
+  const newValue = value[current] === undefined ? undefined : normalize(value[current]);
+  if (oldValue !== undefined && newValue !== undefined && JSON.stringify(oldValue) !== JSON.stringify(newValue)) {
+    throw new EnergyPurchaseError('INVALID_RESPONSE', `Conflicting ${legacy}/${current} response fields.`);
+  }
+  return newValue === undefined ? oldValue : newValue;
+}
+
+function normalizeConfig(value) {
+  if (!isRecord(value)) throw new EnergyPurchaseError('INVALID_RESPONSE', 'Energy configuration must be an object.');
+  const config = {
+    ...value,
+    min_energy: responseInteger(value.min_energy, 'min_energy'),
+    max_energy: responseInteger(value.max_energy, 'max_energy'),
+    max_batch_receivers: responseAlias(value, 'max_batch_receivers', 'max_receivers', item => responseInteger(item, 'max_receivers')),
+    supported_durations: responseAlias(value, 'supported_durations', 'durations'),
+    energy_presets: responseAlias(value, 'energy_presets', 'presets')
+  };
+  if (!config.max_batch_receivers || config.min_energy > config.max_energy) {
+    throw new EnergyPurchaseError('INVALID_RESPONSE', 'Energy configuration limits are invalid.');
+  }
+  return config;
+}
+
+function sunToTrxString(sun) {
+  const value = BigInt(sun);
+  const whole = value / 1_000_000n;
+  const frac = (value % 1_000_000n).toString().padStart(6, '0').replace(/0+$/, '');
+  return frac ? `${whole}.${frac}` : whole.toString();
+}
+
+function normalizeQuote(value) {
+  if (!isRecord(value) || typeof value.can_fulfill !== 'boolean') {
+    throw new EnergyPurchaseError('INVALID_RESPONSE', 'Quote must include a boolean can_fulfill.');
+  }
+  if (!value.can_fulfill) {
+    throw new EnergyPurchaseError('POOL_INSUFFICIENT', 'The resource pool cannot fulfill this purchase.');
+  }
+  // This SDK signs native TRX transfers only. The current quote must supply its own payee.
+  if (value.payment_route === 'contract') {
+    throw new EnergyPurchaseError('ORDER_TEMPORARILY_UNAVAILABLE', 'This quote requires an unsupported contract payment.');
+  }
+  if (value.payment_route !== undefined && value.payment_route !== 'transfer') {
+    throw new EnergyPurchaseError('INVALID_RESPONSE', 'Unknown energy payment route.');
+  }
+  const payee = value.pay_address === undefined ? value.payment_address : value.pay_address;
+  if (payee == null || (typeof payee === 'string' && !payee.trim())) {
+    throw new EnergyPurchaseError('ORDER_TEMPORARILY_UNAVAILABLE', 'The quote has no transfer address.');
+  }
+  const totalSun = responseAlias(value, 'total_sun', 'amount_sun', item => responseInteger(item, 'amount_sun'));
+  responseInteger(totalSun, 'amount_sun');
+  const totalTrx = sunToTrxString(totalSun);
+  const quote = {
+    ...value,
+    ...(value.amount_trx !== undefined ? { amount_trx: totalTrx } : {}),
+    total_sun: totalSun,
+    total_trx: totalTrx,
+    payment_address: responseAlias(value, 'payment_address', 'pay_address')
+  };
+  try {
+    validateAddress(quote.payment_address, 'quote payment address');
+  } catch (cause) {
+    throw new EnergyPurchaseError('INVALID_RESPONSE', 'Energy quote has an invalid payment address.', { cause });
+  }
+  return quote;
+}
+
+function normalizeOrderId(value) {
+  if ((typeof value === 'number' && Number.isSafeInteger(value) && value > 0) ||
+      (typeof value === 'string' && value.trim())) return String(value).trim();
+  throw new EnergyPurchaseError('INVALID_ORDER_ID', 'Order id must be a positive safe integer or nonempty string.');
+}
+
+function normalizeOrder(value, signedTxId) {
+  if (!isRecord(value)) throw new EnergyPurchaseError('INVALID_RESPONSE', 'Energy order must be an object.');
+  const batch = isRecord(value.batch) ? value.batch : {};
+  try {
+    const present = item => (item === null || item === undefined || item === '' ? undefined : item);
+    const id = responseAlias({ legacy: present(batch.id), current: present(value.id) }, 'legacy', 'current', normalizeOrderId);
+    if (id === undefined) throw new Error('missing id');
+    const token = responseAlias({ legacy: present(batch.access_token), current: present(value.access_token) }, 'legacy', 'current');
+    if (token !== undefined && typeof token !== 'string') throw new Error('invalid token');
+    const normalizeOptionalHex = item => {
+      const hex = normalizeHex(item);
+      if (!hex) throw new Error('invalid tx id');
+      return hex;
+    };
+    const topTxId = responseAlias(
+      { payment_tx_id: present(value.payment_tx_id), tx_id: present(value.tx_id) },
+      'payment_tx_id',
+      'tx_id',
+      normalizeOptionalHex
+    );
+    const txId = responseAlias(
+      { legacy: present(value.payment?.tx_hash), current: topTxId },
+      'legacy',
+      'current',
+      normalizeOptionalHex
+    ) ?? signedTxId;
+    if (normalizeHex(txId) !== normalizeHex(signedTxId)) throw new Error('transaction mismatch');
+    const state = responseAlias({ legacy: present(batch.state), current: present(value.state) }, 'legacy', 'current');
+    if (state !== undefined && (typeof state !== 'string' || !state.trim())) throw new Error('invalid state');
+    return { id, token: token || undefined, txId: signedTxId, state: state || 'pending' };
+  } catch {
+    throw new EnergyPurchaseError('INVALID_RESPONSE', 'Energy order has missing, conflicting or invalid identity fields.');
   }
 }
 
@@ -139,7 +265,6 @@ function validateQuoteInput(input, config) {
       'duration must be explicitly selected from the live /v1/config supported_durations list.'
     );
   }
-  validateAddress(config.payment_address, 'config payment_address');
 }
 
 function normalizeHex(value) {
@@ -154,8 +279,11 @@ function transactionExecution(value) {
 
 function hasTransactionInfo(value, txId) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const responseId = normalizeHex(value.id);
-  return responseId ? responseId === normalizeHex(txId) : Boolean(value.receipt || value.blockNumber !== undefined);
+  if (value.id !== undefined) {
+    const responseId = normalizeHex(value.id);
+    return Boolean(responseId) && responseId === normalizeHex(txId);
+  }
+  return Boolean(value.receipt || value.blockNumber !== undefined);
 }
 
 function isTransactionNotFound(error) {
@@ -271,7 +399,13 @@ function recoveredOrderMetadata(order) {
   const payment = order.payment && typeof order.payment === 'object' && !Array.isArray(order.payment)
     ? { tx_hash: order.payment.tx_hash }
     : undefined;
-  return { ...(batch ? { batch } : {}), ...(payment ? { payment } : {}) };
+  // Current API responses/history use top-level fields. Retain only identities
+  // and delivery state, never the access token or a replayable signed body.
+  const top = {};
+  for (const key of ['id', 'state', 'tx_id', 'payment_tx_id']) {
+    if (typeof order[key] === 'string' || typeof order[key] === 'number') top[key] = order[key];
+  }
+  return { ...top, ...(batch ? { batch } : {}), ...(payment ? { payment } : {}) };
 }
 
 /** Strip every replayable credential before a risk crosses the storage/API boundary. */
@@ -293,7 +427,8 @@ function assertRiskRecord(risk, payerAddress) {
     Number.isSafeInteger(risk?.createdAt) &&
     risk.createdAt >= 0 &&
     Number.isSafeInteger(risk?.expiresAt) &&
-    risk.expiresAt >= risk.createdAt;
+    risk.expiresAt >= risk.createdAt &&
+    (risk?.txExpiration === undefined || (Number.isSafeInteger(risk.txExpiration) && risk.txExpiration > 0));
   if (
     !risk ||
     typeof risk !== 'object' ||
@@ -483,12 +618,15 @@ function signedTransactionForWire(signed) {
   };
 }
 
+function isCapacityRefusal(status, code) {
+  return status === 503 && (code === 'ORDER_TEMPORARILY_UNAVAILABLE' || code === 'ACTIVATION_BUDGET_LOW');
+}
+
 function shouldClearSignedRisk(error) {
-  return error instanceof EnergyPurchaseError &&
-    error.isBusinessError &&
-    Number(error.status) >= 400 &&
-    Number(error.status) < 500 &&
-    DETERMINISTIC_PRE_BROADCAST_CODES.has(error.code);
+  if (!(error instanceof EnergyPurchaseError) || !error.isBusinessError) return false;
+  const status = Number(error.status);
+  return isCapacityRefusal(status, error.code) ||
+    (status >= 400 && status < 500 && DETERMINISTIC_PRE_BROADCAST_CODES.has(error.code));
 }
 
 function createAbortSignal(timeoutMs, externalSignal) {
@@ -656,10 +794,12 @@ export function createEnergyPurchaseClient(options = {}) {
       const code = typeof envelope?.code === 'string' && envelope.code.length > 0
         ? envelope.code.toUpperCase()
         : 'HTTP_ERROR';
+      // A named refusal is a business result, not an ambiguous gateway outage.
+      const refused = isCapacityRefusal(response.status, code);
       throw new EnergyPurchaseError(code, envelope?.msg || `Energy purchase API returned HTTP ${response.status}.`, {
         status: response.status,
-        isBusinessError: response.status >= 400 && response.status < 500 && code !== 'HTTP_ERROR',
-        retryable: response.status >= 500
+        isBusinessError: refused || (response.status >= 400 && response.status < 500 && code !== 'HTTP_ERROR'),
+        retryable: response.status >= 500 && !refused
       });
     }
     if (envelope?.code !== '0') {
@@ -672,41 +812,37 @@ export function createEnergyPurchaseClient(options = {}) {
     return envelope.data;
   }
 
-  const getConfig = requestOptions => request('GET', ENERGY_PURCHASE_PATHS.config, requestOptions);
+  const getConfig = async requestOptions => normalizeConfig(await request('GET', ENERGY_PURCHASE_PATHS.config, requestOptions));
   const getCurrentPrice = requestOptions => request('GET', ENERGY_PURCHASE_PATHS.currentPrice, requestOptions);
   const getPoolHealth = requestOptions => request('GET', ENERGY_PURCHASE_PATHS.poolHealth, requestOptions);
 
   async function quote(input, requestOptions) {
-    const config = input.config || (await getConfig(requestOptions));
+    const config = input.config ? normalizeConfig(input.config) : await getConfig(requestOptions);
     validateQuoteInput(input, config);
     const result = await request('POST', ENERGY_PURCHASE_PATHS.quote, {
       ...requestOptions,
-      body: { receivers: input.receivers, quantity: input.energyPerReceiver, duration: input.duration }
+      body: { receivers: input.receivers, energy_per_receiver: input.energyPerReceiver }
     });
-    if (
-      !result ||
-      !Number.isSafeInteger(Number(result.total_sun)) ||
-      Number(result.total_sun) <= 0
-    ) {
-      throw new EnergyPurchaseError('INVALID_RESPONSE', 'Energy purchase quote is missing required fields.');
-    }
-    return { ...result, payment_address: config.payment_address };
+    return normalizeQuote(result);
   }
 
   async function getOrder(orderId, requestOptions = {}) {
-    if (orderId === undefined || orderId === null || String(orderId).length === 0) {
-      throw new EnergyPurchaseError('INVALID_ORDER_ID', 'orderId is required.');
-    }
-    return request('GET', ENERGY_PURCHASE_PATHS.order(orderId), requestOptions);
+    return request('GET', ENERGY_PURCHASE_PATHS.order(normalizeOrderId(orderId)), requestOptions);
   }
 
   async function getHistory(address, historyOptions = {}) {
-    void address;
-    void historyOptions;
-    throw new EnergyPurchaseError(
-      'UNSUPPORTED_OPERATION',
-      'The authoritative energy API has no order-history endpoint; persist the returned order ID and access token.'
-    );
+    validateAddress(address, 'history address');
+    const { page = 1, size = 20, signal, timeoutMs } = historyOptions;
+    if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(size) || size < 1 || size > 200) {
+      throw new EnergyPurchaseError('INVALID_PAGINATION', 'History page must be a positive safe integer and size must be between 1 and 200.');
+    }
+    const query = new URLSearchParams({ address, page: String(page), size: String(size) });
+    const result = await request('GET', `${ENERGY_PURCHASE_PATHS.history}?${query}`, { signal, timeoutMs });
+    if (!isRecord(result) || !Array.isArray(result.rows) || !result.rows.every(isRecord) ||
+        !Number.isSafeInteger(result.total) || result.total < result.rows.length) {
+      throw new EnergyPurchaseError('INVALID_RESPONSE', 'History must contain rows and a nonnegative safe integer total.');
+    }
+    return result;
   }
 
   async function buildAndSignPayment({ payerAddress, payAddress, amountSun, receivers, energyPerReceiver, duration, signTransaction }) {
@@ -760,21 +896,27 @@ export function createEnergyPurchaseClient(options = {}) {
         const info = await trx.getUnconfirmedTransactionInfo(txId);
         if (hasTransactionInfo(info, txId)) {
           included = { status: 'included', execution: transactionExecution(info) };
+        } else if (!(isRecord(info) && Object.keys(info).length === 0)) {
+          unavailable = true;
         }
       } catch (error) {
         if (!isTransactionNotFound(error)) unavailable = true;
       }
     }
 
+    let solidifiedChecked = false;
     if (typeof trx?.getTransactionInfo === 'function') {
       attempted += 1;
       try {
         const info = await trx.getTransactionInfo(txId);
         if (hasTransactionInfo(info, txId)) {
-          return { status: 'solidified', execution: transactionExecution(info) };
+          return { status: 'solidified', execution: transactionExecution(info), solidifiedChecked: true };
         }
+        if (isRecord(info) && Object.keys(info).length === 0) solidifiedChecked = true;
+        else unavailable = true;
       } catch (error) {
-        if (!isTransactionNotFound(error)) unavailable = true;
+        if (isTransactionNotFound(error)) solidifiedChecked = true;
+        else unavailable = true;
       }
     }
 
@@ -786,14 +928,49 @@ export function createEnergyPurchaseClient(options = {}) {
         const transaction = await trx.getTransaction(txId);
         if (normalizeHex(transaction?.txID) === normalizeHex(txId)) {
           const execution = transactionExecution(transaction);
-          return { status: execution === 'unknown' ? 'observed' : 'included', execution };
+          return { status: execution === 'unknown' ? 'observed' : 'included', execution, solidifiedChecked };
+        }
+        if (transaction != null && !(isRecord(transaction) && Object.keys(transaction).length === 0)) {
+          unavailable = true;
         }
       } catch (error) {
         if (!isTransactionNotFound(error)) unavailable = true;
       }
     }
 
-    return { status: attempted === 0 || unavailable ? 'unavailable' : 'not_found', execution: 'unknown' };
+    return {
+      status: attempted === 0 || unavailable ? 'unavailable' : 'not_found',
+      execution: 'unknown',
+      solidifiedChecked: !unavailable && solidifiedChecked
+    };
+  }
+
+  async function lookupSolidifiedBlockTimestamp() {
+    try {
+      let block = null;
+      if (typeof tronWeb?.trx?.getConfirmedCurrentBlock === 'function') {
+        block = await tronWeb.trx.getConfirmedCurrentBlock();
+      } else if (typeof tronWeb?.solidityNode?.request === 'function') {
+        block = await tronWeb.solidityNode.request('walletsolidity/getnowblock');
+      }
+      const ts = Number(block?.block_header?.raw_data?.timestamp);
+      return Number.isSafeInteger(ts) && ts > 0 ? ts : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function isProvenExpiredUnbroadcast(risk, lookup) {
+    if (risk.paymentConfirmed || (risk.chainStatus && risk.chainStatus !== 'unknown')) return false;
+    if (lookup.status !== 'not_found' || !lookup.solidifiedChecked) return false;
+    if (!Number.isSafeInteger(risk.txExpiration) || risk.txExpiration <= 0) return false;
+    const solidifiedTs = await lookupSolidifiedBlockTimestamp();
+    if (solidifiedTs === null || solidifiedTs <= risk.txExpiration + EXPIRED_TX_SAFETY_MARGIN_MS) return false;
+    // Re-check absence AFTER establishing solidified block time > expiration + margin (prevents freeze/TOCTOU).
+    const confirmedAbsent = await lookupTransaction(risk.signedTxId);
+    if (confirmedAbsent.status === 'not_found' && confirmedAbsent.solidifiedChecked === true) return true;
+    recordChainLookup(risk, confirmedAbsent);
+    return false;
   }
 
   function recordChainLookup(risk, lookup) {
@@ -808,6 +985,36 @@ export function createEnergyPurchaseClient(options = {}) {
     writeRisk(storage, risk);
   }
 
+  async function recoverOrderFromHistory(risk, historyOptions) {
+    // The endpoint scopes the result to payerAddress. Require an exact tx ID
+    // as well; a matching order number alone cannot identify a payment.
+    try {
+      const history = await getHistory(risk.payerAddress, historyOptions);
+      for (const row of history.rows) {
+        if (row.payer_address !== undefined && row.payer_address !== risk.payerAddress) continue;
+        if (normalizeHex(row.payment_tx_id) !== normalizeHex(risk.signedTxId)) continue;
+        let id;
+        try { id = normalizeOrderId(row.order_id); } catch { continue; }
+        risk.paymentConfirmed = true;
+        // A receiver's history row must not replace the aggregate order's terminal state.
+        const prior = risk.recoveredOrder;
+        const state = prior?.state ?? prior?.batch?.state;
+        risk.recoveredOrder = recoveredOrderMetadata({ id, tx_id: risk.signedTxId });
+        if (String(prior?.id ?? prior?.batch?.id) === id && ENERGY_PURCHASE_TERMINAL_STATES.includes(state)) {
+          risk.recoveredOrder.state = state;
+        }
+        writeRisk(storage, risk);
+        signedRequests.delete(replayKey(risk));
+        return true;
+      }
+    } catch (error) {
+      if (error.code === 'RISK_STORE_UNAVAILABLE') throw error;
+      // History is eventually consistent. An error or a page without this
+      // transaction proves nothing about whether the payment was accepted.
+    }
+    return false;
+  }
+
   async function reconcilePaymentRisksUnlocked(payerAddress, reconcileOptions = {}) {
     validateAddress(payerAddress, 'payerAddress');
     const risks = readRisks(storage, payerAddress);
@@ -820,10 +1027,12 @@ export function createEnergyPurchaseClient(options = {}) {
         continue;
       }
       if (!fingerprint || risk.networkFingerprint !== fingerprint) continue;
+      if (await recoverOrderFromHistory(risk, reconcileOptions.history)) continue;
       const signedRequest = signedRequests.get(replayKey(risk));
       if (confirmReplay && signedRequest && risk.paymentConfirmed !== true) {
         try {
           const recoveredOrder = await request('POST', ENERGY_PURCHASE_PATHS.buy, { body: signedRequest });
+          normalizeOrder(recoveredOrder, risk.signedTxId);
           // Keep an accepted/recovered marker until the caller explicitly records
           // the returned order and clears it. Automatically clearing here would
           // let purchase() sign a second payment in the same invocation.
@@ -838,16 +1047,16 @@ export function createEnergyPurchaseClient(options = {}) {
             writeRisk(storage, risk);
             signedRequests.delete(replayKey(risk));
             continue;
-          } else if (shouldClearSignedRisk(error)) {
-            clearStoredRisk(payerAddress, risk.signedTxId);
-            continue;
           }
-          // Ambiguous replay failures fall through to read-only chain evidence.
+          // A rejection of this replay cannot disprove acceptance of an earlier
+          // attempt. Only independent solidified failure may clear the risk.
         }
       }
 
       const lookup = await lookupTransaction(risk.signedTxId);
       if (lookup.status === 'solidified' && lookup.execution === 'failed' && !risk.paymentConfirmed) {
+        clearStoredRisk(payerAddress, risk.signedTxId);
+      } else if (await isProvenExpiredUnbroadcast(risk, lookup)) {
         clearStoredRisk(payerAddress, risk.signedTxId);
       } else {
         recordChainLookup(risk, lookup);
@@ -879,7 +1088,7 @@ export function createEnergyPurchaseClient(options = {}) {
     validateAddress(input.payerAddress, 'payerAddress');
     assertCurrentPayer(input.payerAddress);
     const risksBeforeReconciliation = readRisks(storage, input.payerAddress);
-    // Starting a new purchase only performs read-only chain reconciliation.
+    // Starting a new purchase only performs read-only history/chain reconciliation.
     // Replaying an older signed body requires the caller to invoke the explicit
     // recovery API with confirmReplay=true.
     const reconciledRisks = await reconcilePaymentRisksUnlocked(input.payerAddress);
@@ -897,7 +1106,8 @@ export function createEnergyPurchaseClient(options = {}) {
     }
 
     input.onState?.('quoting');
-    const config = input.config || (await getConfig({ signal: input.signal }));
+    // A cached preview config cannot authorize a payment after limits change.
+    const config = await getConfig({ signal: input.signal });
     const durations = Array.isArray(config?.supported_durations)
       ? config.supported_durations.filter(value => typeof value === 'string' && value.trim()).map(value => value.trim())
       : [];
@@ -923,12 +1133,12 @@ export function createEnergyPurchaseClient(options = {}) {
     if (typeof input.expectedPayAddress !== 'string') {
       throw new EnergyPurchaseError(
         'CONFIRMATION_REQUIRED',
-        'expectedPayAddress is required and must match the live configuration exactly.'
+        'expectedPayAddress is required and must match the authoritative quote exactly.'
       );
     }
     validateAddress(input.expectedPayAddress, 'expectedPayAddress');
     if (authoritativeQuote.payment_address !== input.expectedPayAddress) {
-      throw new EnergyPurchaseError('PAYMENT_ADDRESS_CHANGED', 'The configured payment address differs from the confirmed address.');
+      throw new EnergyPurchaseError('PAYMENT_ADDRESS_CHANGED', 'The quoted payment address differs from the confirmed address.');
     }
     const networkFingerprint = requireNetworkFingerprint();
 
@@ -968,11 +1178,12 @@ export function createEnergyPurchaseClient(options = {}) {
       );
     }
     const signedExpiration = Number(signed.raw_data?.expiration);
-    const signedDeadline = Number.isFinite(signedExpiration) ? signedExpiration : now() + orderTtlMs;
+    const txExpiration = Number.isSafeInteger(signedExpiration) && signedExpiration > 0 ? signedExpiration : undefined;
+    const signedDeadline = txExpiration ?? now() + orderTtlMs;
     const retryDeadline = Math.min(signedDeadline, now() + paymentRetryTimeoutMs);
     const signedRequest = {
       receivers: [...input.receivers],
-      energy: input.energyPerReceiver,
+      energy_per_receiver: input.energyPerReceiver,
       duration: input.duration,
       payer_address: input.payerAddress,
       signed_transaction: signedTransactionForWire(signed)
@@ -982,14 +1193,16 @@ export function createEnergyPurchaseClient(options = {}) {
       ...intent,
       signedTxId: txId,
       state: 'signed',
-      expiresAt: signedDeadline
+      expiresAt: signedDeadline,
+      ...(txExpiration !== undefined ? { txExpiration } : {})
     };
     rememberSignedRequest(risk, signedRequest);
     writeRisk(storage, risk);
 
     input.onState?.('submitting');
     let order;
-    while (!order) {
+    let paymentMayHaveBeenBroadcast = false;
+    while (true) {
       if (input.signal?.aborted) throw new EnergyPurchaseError('ABORTED', 'Energy purchase was aborted.');
       writeRisk(storage, risk);
       try {
@@ -997,17 +1210,21 @@ export function createEnergyPurchaseClient(options = {}) {
           body: signedRequest,
           signal: input.signal
         });
+        break;
       } catch (error) {
         if (error.isBusinessError) {
           if (error.code === 'TX_ALREADY_CLAIMED') {
             risk.paymentConfirmed = true;
             writeRisk(storage, risk);
-            error.paymentRisk = risk;
-          } else if (shouldClearSignedRisk(error)) {
+            error.paymentRisk = publicRisk(risk);
+          } else if (!paymentMayHaveBeenBroadcast && shouldClearSignedRisk(error)) {
             clearStoredRisk(input.payerAddress, txId);
+          } else {
+            error.paymentRisk = publicRisk(risk);
           }
           throw error;
         }
+        paymentMayHaveBeenBroadcast = true;
         if (now() >= retryDeadline) {
           const lookup = await lookupTransaction(txId);
           if (['observed', 'included', 'solidified'].includes(lookup.status)) {
@@ -1036,6 +1253,7 @@ export function createEnergyPurchaseClient(options = {}) {
               orderId: null,
               txHash: txId,
               state: 'pending',
+              reconciliationRequired: true,
               observedOnChain: true,
               confirmedOnChain: lookup.status === 'solidified',
               chainStatus: lookup.status,
@@ -1053,28 +1271,57 @@ export function createEnergyPurchaseClient(options = {}) {
       }
     }
 
-    clearStoredRisk(input.payerAddress, txId);
-    const batch = order?.batch;
-    const payment = order?.payment;
-    if (!batch || typeof batch.id !== 'string' || typeof batch.access_token !== 'string') {
-      throw new EnergyPurchaseError('INVALID_RESPONSE', 'Energy purchase response is missing batch or access token.');
+    let acceptedOrder;
+    try {
+      acceptedOrder = normalizeOrder(order, txId);
+    } catch (error) {
+      error.paymentRisk = publicRisk(risk);
+      throw error;
     }
-    const orderId = batch.id;
-    const txHash = payment?.tx_hash || txId;
-    input.onOrderAccepted?.({ orderId, txHash, state: batch.state || 'pending' });
-    input.onState?.('delivering');
-    const detail = await pollOrder(orderId, {
-      token: batch.access_token,
+    const orderId = acceptedOrder.id;
+    const txHash = acceptedOrder.txId;
+    // An HTTP success means the service may have accepted and broadcast the
+    // signed payment. Commit that fact before exposing the order result: a
+    // crash, malformed response, or callback failure must never erase the
+    // durable marker and permit another signature.
+    risk.paymentConfirmed = true;
+    risk.recoveredOrder = recoveredOrderMetadata(order);
+    writeRisk(storage, risk);
+    signedRequests.delete(replayKey(risk));
+    input.onOrderAccepted?.({ orderId, txHash, state: acceptedOrder.state });
+    const canPoll = acceptedOrder.token && !ENERGY_PURCHASE_TERMINAL_STATES.includes(acceptedOrder.state);
+    if (canPoll) input.onState?.('delivering');
+    const detail = canPoll ? await pollOrder(orderId, {
+      token: acceptedOrder.token,
       signal: input.signal,
       onState: input.onOrderState
-    });
-    const state = detail?.state || batch.state || 'pending';
+    }) : null;
+    const state = detail?.state || acceptedOrder.state;
+    const reconciliationRequired = !ENERGY_PURCHASE_TERMINAL_STATES.includes(state);
+    if (detail && !reconciliationRequired) {
+      // Some order endpoints omit the requested id. Reject conflicting identities.
+      try {
+        const settled = normalizeOrder(
+          { ...detail, ...(detail.id == null && detail.batch?.id == null ? { id: orderId } : {}) },
+          txId
+        );
+        if (settled.id !== orderId) throw new EnergyPurchaseError('INVALID_RESPONSE', 'Order detail id differs from the accepted order.');
+      } catch (error) {
+        error.paymentRisk = publicRisk(risk);
+        throw error;
+      }
+      const recovered = risk.recoveredOrder;
+      if (recovered.batch) recovered.batch.state = state;
+      if (recovered.id !== undefined || recovered.state !== undefined) recovered.state = state;
+      writeRisk(storage, risk);
+    }
     if (state === 'failed' || state === 'expired') {
       throw new EnergyPurchaseError('DELIVERY_FAILED', 'Payment was accepted but energy delivery failed.', {
-        details: { orderId, txHash, state, detail }
+        details: { orderId, txHash, state, detail, reconciliationRequired },
+        paymentRisk: publicRisk(risk)
       });
     }
-    return { ok: true, orderId, txHash, state, detail };
+    return { ok: true, orderId, txHash, state, detail, reconciliationRequired, paymentRisk: publicRisk(risk) };
   }
 
   async function purchase(input) {
@@ -1109,7 +1356,7 @@ export function createEnergyPurchaseClient(options = {}) {
       if (targets.some(risk => risk.paymentConfirmed !== true)) {
         throw new EnergyPurchaseError(
           'MANUAL_RESOLUTION_REQUIRED',
-          'Only a payment accepted by exact /buy replay or proven solidified can be cleared automatically; unresolved risks require operator recovery.'
+          'Only a payment accepted by /buy, matched in payer history or proven solidified can be acknowledged; unresolved risks require operator recovery.'
         );
       }
       clearStoredRisk(payerAddress, riskId);

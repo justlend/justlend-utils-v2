@@ -5,13 +5,14 @@ import * as system from '../utils/systemV2';
 import * as blockchain from '../utils/blockchain';
 
 // Mainnet deployments verified against the live App and read-only chain data
-// on 2026-09-18. Keep these expectations independent of the SDK registry.
+// on 2026-09-18, except MULTI, updated from the App configuration on 2026-12-23.
+// Keep these expectations independent of the SDK registry.
 const MOOLAH = 'TDH4dhmVQQNc1ZNudJwWzBcs2h6ahhWrpp';
 const PROVIDER = 'TMDENHFSiRzmJNSEBAFmrDbLkQ672iPN8H';
 const VAULT = 'THpxp8RpCUGk55dV7oL1LfxDeP9QvouxmM';
 const SINGLE = 'TQoiXqruw4SqYPwHAd6QiNZ3ES4rLsejAj';
 const USDD = 'TYxJzmeDyxuxFbaGywjivfkft75qLeS485';
-const MULTI = 'TUsyCPRyQdMsn9WnJcssBFXtzg6bUVbty6';
+const MULTI = 'TEsWjG59U5K2ixE8CxHAfKR4M7Vhukrcs9';
 const V2_REWARDS = 'TRiE1tGxBitNAMUazZ6Kk7GA36hpPdzUSL';
 const ACCOUNT = 'TKGRE6oiU3rEzasue4MsB6sCXXSTx9BAe3';
 const MARKET = {

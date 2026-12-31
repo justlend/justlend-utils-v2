@@ -29,7 +29,7 @@ export const validateTrustedFullHost = (input, allowUntrusted = false) => {
   } catch {
     throw new Error(`Invalid JUSTLEND_FULLHOST URL: ${input}`);
   }
-  const isLoopback = ['localhost', '127.0.0.1', '::1'].includes(url.hostname);
+  const isLoopback = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(url.hostname);
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopback)) {
     throw new Error('JUSTLEND_FULLHOST must use HTTPS (HTTP is allowed only for loopback)');
   }
@@ -74,7 +74,7 @@ const Config = {
      MerkleDistributor: 'TQoiXqruw4SqYPwHAd6QiNZ3ES4rLsejAj',
      MerkleDistributorNEWUSDD: 'TYxJzmeDyxuxFbaGywjivfkft75qLeS485',
      // Separate multi-token deployments (uint256[] amounts); proofs are not interchangeable.
-     MultiMerkleDistributor: 'TUsyCPRyQdMsn9WnJcssBFXtzg6bUVbty6',
+     MultiMerkleDistributor: 'TEsWjG59U5K2ixE8CxHAfKR4M7Vhukrcs9',
      MerkleDistributorV2: 'TRiE1tGxBitNAMUazZ6Kk7GA36hpPdzUSL',
      PublicLiquidatorProxy: 'TGDuQaHtvadVL5z9PMM874CaehQnwf3qJi',
      WtrxContractProxy: 'TNUC9Qb1rRpS5CbWLmNMxXBjyFoydXjWFR',
